@@ -102,6 +102,8 @@ Limites:
 
 **Por que o WARP:** o YouTube barra o IP da Hostinger ("Sign in to confirm you're not a bot"). Testado em 19/10/2026: IPv4 e IPv6 do servidor bloqueados em todos os clientes do yt-dlp, e um provedor de PO token (bgutil) também não adianta, porque o bloqueio é pelo IP, antes de qualquer token. Saindo pela rede da Cloudflare, o mesmo Short baixa normal.
 
+Se o WARP perder a conexão, o healthcheck reconecta e reinicia o container sozinho em 1 a 2 minutos.
+
 O compose sobe um segundo serviço, `warp` (imagem `caomingjun/warp`, ~100 MB de RAM), que vira um proxy SOCKS5 só pro yt-dlp (`YOUTUBE_PROXY=socks5h://warp:1080`, dá pra trocar no `.env`). Ele não publica porta nenhuma: só o 911 enxerga. O registro do WARP fica em `warp/` (fora do git) e sobrevive aos reinícios. O Pinterest não passa por ele.
 
 Se a Cloudflare ou o YouTube mudarem e o WARP parar de passar, o card de erro avisa. Aí o plano B são **cookies** de uma conta do Google, que o yt-dlp usa junto com o WARP:
