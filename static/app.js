@@ -36,13 +36,7 @@ const I = {
   plus: svg('<path d="M12 5v14M5 12h14"/>', 16, 2.4),
   open: svg('<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>', 18, 2),
 }
-$("#vclose").innerHTML = I.back
-$("#vdl").innerHTML = I.dl
-$("#vren").innerHTML = I.pencil
-$("#vlab").innerHTML = I.tag
-$("#vdel").innerHTML = I.trash
-$("#vprev").innerHTML = I.back
-$("#vnext").innerHTML = I.next
+Object.entries({ vclose: "back", vdl: "dl", vren: "pencil", vlab: "tag", vdel: "trash", vprev: "back", vnext: "next" }).forEach(([id, i]) => $("#" + id).innerHTML = I[i])
 $$("[data-close].x").forEach(b => b.innerHTML = I.close)
 if (/Mac|iPhone|iPad/.test(navigator.platform)) $("#kbd").textContent = "⌘ F"
 
@@ -52,17 +46,16 @@ const KINDS = {
   video: "mp4 webm mov m4v mkv ogv",
   audio: "mp3 wav ogg m4a flac aac opus",
   pdf: "pdf",
-  text: "txt md csv json log xml yml yaml ini conf",
 }
 const KIND = {}
 for (const k in KINDS) for (const x of KINDS[k].split(" ")) KIND[x] = k
 const ext = n => n.includes(".") ? n.split(".").pop().toLowerCase() : ""
-const kind = e => KIND[ext(e.name)] || "other"
+const kind = e => KIND[ext(e.name)] || "other"  // other: o editor de texto tenta abrir
 const label = e => esc(ext(e.name).slice(0, 4).toUpperCase() || "FILE")
 const title = e => e.label || (e.name.includes(".") ? e.name.slice(0, e.name.lastIndexOf(".")) : e.name)
 const nameOf = e => e.label || e.name  // o rótulo aparece no lugar do nome do arquivo
 const raw = e => "/raw/" + enc(e.path)
-const thumbUrl = e => ext(e.name) == "svg" ? raw(e) : `/thumb/${enc(e.path)}?v=${e.mtime}-${e.size}`
+const thumb = e => `<img loading="lazy" alt="" draggable="false" src="${ext(e.name) == "svg" ? raw(e) : `/thumb/${enc(e.path)}?v=${e.mtime}-${e.size}`}" onerror="this.remove()">`
 const fmtSize = n => {
   let i = 0
   while (n >= 1024 && i < 4) { n /= 1024; i++ }
@@ -84,6 +77,16 @@ async function api(url, opt) {
 }
 const get = url => api(url).then(r => r.json())
 const post = (url, body) => api(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(r => r.json())
+
+const fs = (action, path, more) => post("/api/fs", { action, path, ...more })
+const trash = (action, id) => post("/api/trash", { action, id })
+const refresh = () => { load(); loadStats() }
+// um por um, parando no primeiro erro (que o api() já mostrou); devolve o que deu certo
+async function each(list, fn) {
+  const done = []
+  for (const x of list) try { done.push(await fn(x)) } catch { break }
+  return done
+}
 
 // ---------- estado ----------
 const DIR = { energy: "Energy", docs: "Documents" }
@@ -134,7 +137,7 @@ function clip(e, i) {
   const k = kind(e)
   let media = `<span class="label">${label(e)}</span>`
   if (k == "video") media = `<video muted playsinline preload="none" data-src="${raw(e)}#t=0.5"></video><button class="playbtn" aria-label="Play ${esc(title(e))}">${I.play}</button>`
-  if (k == "image") media += `<img loading="lazy" alt="" src="${thumbUrl(e)}" onerror="this.remove()">`
+  if (k == "image") media += thumb(e)
   return `<article class="clip" data-i="${i}">
     <div class="media" data-media>${media}</div>
     <div class="cinfo">
@@ -145,7 +148,7 @@ function clip(e, i) {
 }
 
 function doc(e) {
-  const img = kind(e) == "image" ? `<img loading="lazy" alt="" draggable="false" src="${thumbUrl(e)}" onerror="this.remove()">` : ""
+  const img = ["image", "pdf"].includes(kind(e)) && !nocovers.has(e.shelf) ? thumb(e) : ""
   return `<div class="doc${sel.has(e.path) ? " sel" : ""}" data-path="${esc(e.path)}" draggable="true">
     <button class="dopen" data-open title="${esc(e.name)}"><span class="tile">${label(e)}${img}<span class="tick">${I.check}</span></span>
       <span class="dname">${e.label ? `<span class="lbl">${I.tagSm}</span>` : ""}${esc(nameOf(e))}</span></button>
@@ -162,7 +165,7 @@ function render() {
   drawSelbar()
   if (tab == "docs") return renderDocs(q)
   // Energy é um feed: o que chegou por último fica em cima
-  shown = items.energy.filter(e => !q || fold(e.name).includes(q) || fold(e.label || "").includes(q)).sort((a, b) => b.added - a.added)
+  shown = items.energy.filter(matches(q)).sort((a, b) => b.added - a.added)
   if (!shown.length) {
     $("#list").innerHTML = q ? nothing()
       : `<div class="empty"><b>Nothing here yet</b>Use + to save a Pinterest pin, a YouTube Short or a photo/video from this device.</div>`
@@ -205,15 +208,23 @@ let selecting = false   // modo seleção ligado pelo botão (celular: toque mar
 let clipboard = null    // { cut, paths } do Ctrl+C / Ctrl+X
 let activeShelf = ""    // última estante em que se mexeu: é onde o Ctrl+V cola
 let lastPick = null     // âncora do Shift+clique
-const collapsed = new Set((() => { try { return JSON.parse(localStorage.getItem("911.closed")) || [] } catch { return [] } })())
-const saveCollapsed = () => { try { localStorage.setItem("911.closed", JSON.stringify([...collapsed])) } catch {} }
+// conjuntos de estantes guardados neste navegador: as recolhidas e as que escondem as capas
+const savedSet = key => {
+  const set = new Set((() => { try { return JSON.parse(localStorage.getItem(key)) } catch {} })())
+  set.flip = (name, on = !set.has(name)) => {
+    set[on ? "add" : "delete"](name)
+    try { localStorage.setItem(key, JSON.stringify([...set])) } catch {}
+  }
+  return set
+}
+const collapsed = savedSet("911.closed"), nocovers = savedSet("911.nocovers")
 const byPath = p => items.docs.find(e => e.path == p)
 const count = n => n == 1 ? "1 file" : `${n} files`
 const where = shelf => shelf ? `“${shelf}”` : "Unsorted"
+const matches = q => e => !q || fold(e.name).includes(q) || fold(e.label || "").includes(q)
 
 function renderDocs(q) {
-  const hit = e => !q || fold(e.name).includes(q) || fold(e.label || "").includes(q)
-  const groups = ["", ...shelves].map(name => ({ name, items: items.docs.filter(e => e.shelf == name && hit(e)).sort((a, b) => byName(nameOf(a), nameOf(b))) }))
+  const groups = ["", ...shelves].map(name => ({ name, items: items.docs.filter(e => e.shelf == name && matches(q)(e)).sort((a, b) => byName(nameOf(a), nameOf(b))) }))
   // shown = a ordem da tela (esquerda pra direita, estante por estante); o que está numa estante recolhida fica de fora
   shown = groups.flatMap(g => shelves.length && !q && collapsed.has(g.name) ? [] : g.items)
   const bar = `<div class="docbar">
@@ -234,14 +245,14 @@ function shelfHTML(g, q) {
   // sem estante nenhuma, a lista fica solta, sem o título "Unsorted"
   if (!shelves.length) return `<section class="shelf plain" data-shelf=""><div class="docs">${g.items.map(doc).join("")}</div></section>`
   if (q && !g.items.length) return ""
-  const closed = collapsed.has(g.name) && !q
+  const closed = collapsed.has(g.name) && !q, name = esc(g.name || "Unsorted")
   const body = closed ? "" : g.items.length ? `<div class="docs">${g.items.map(doc).join("")}</div>`
     : `<div class="sempty">${g.name ? "Empty shelf. Drag files here." : "Drag files here to take them off a shelf."}</div>`
-  return `<section class="shelf${closed ? " closed" : ""}" data-shelf="${esc(g.name)}" aria-label="${g.name ? esc(g.name) : "Unsorted"}">
+  return `<section class="shelf${closed ? " closed" : ""}" data-shelf="${esc(g.name)}" aria-label="${name}">
     <header class="shead">
-      <button class="stoggle" data-toggle aria-expanded="${!closed}">${I.chev}<span class="sname">${g.name ? esc(g.name) : "Unsorted"}</span><span class="scount">${g.items.length}</span></button>
+      <button class="stoggle" data-toggle aria-expanded="${!closed}">${I.chev}<span class="sname">${name}</span><span class="scount">${g.items.length}</span></button>
       ${clipboard ? `<button class="chip" data-paste>${I.copy}Paste ${clipboard.paths.length}</button>` : ""}
-      ${g.name ? `<button class="ib" data-shelfmenu aria-label="Options for ${esc(g.name)}">${I.more}</button>` : ""}
+      <button class="ib" data-shelfmenu aria-label="Options for ${name}">${I.more}</button>
     </header>${body}
   </section>`
 }
@@ -255,9 +266,7 @@ function docsClick(ev) {
   const more = ev.target.closest("[data-shelfmenu]")
   if (more) { const r = more.getBoundingClientRect(); return menu(shelfActions(section.dataset.shelf), r.right, r.bottom + 6, true) }
   if (ev.target.closest("[data-toggle]")) {
-    const name = section.dataset.shelf
-    collapsed.has(name) ? collapsed.delete(name) : collapsed.add(name)
-    saveCollapsed()
+    collapsed.flip(section.dataset.shelf)
     return render()
   }
   const d = ev.target.closest(".doc")
@@ -306,14 +315,7 @@ function drawSelbar() {
     <button data-sel="clear" title="Clear selection (Esc)" aria-label="Clear selection">${I.close}</button>`
 }
 const first = () => byPath([...sel][0])
-const ACT = {
-  move: () => pickShelf(),
-  copy: () => copySel(false),
-  label: () => labelItem(first()),
-  rename: () => renameItem(first()),
-  delete: () => deleteSel(),
-  clear: () => clearSel(),
-}
+const ACT = { move: pickShelf, copy: () => copySel(false), label: () => labelItem(first()), rename: () => renameItem(first()), delete: deleteSel, clear: clearSel }
 $("#selbar").onclick = ev => { const a = ev.target.closest("[data-sel]")?.dataset.sel; if (a) ACT[a]() }
 
 // botão direito num documento: age sobre a seleção (ou só nele, se não estava marcado)
@@ -326,25 +328,24 @@ $("#list").addEventListener("contextmenu", ev => {
   const one = sel.size == 1, e = first()
   menu([
     ...one ? [[I.open, "Open", () => { sel.clear(); updateSel(); openViewer(e) }]] : [],
-    [I.shelf, "Move to…", pickShelf],
-    [I.copy, "Copy", () => copySel(false)],
-    ...one ? [[I.tag, e.label ? "Edit label" : "Add label", () => labelItem(e)], [I.pencil, "Rename", () => renameItem(e)]] : [],
+    [I.shelf, "Move to…", ACT.move],
+    [I.copy, "Copy", ACT.copy],
+    ...one ? [[I.tag, e.label ? "Edit label" : "Add label", ACT.label], [I.pencil, "Rename", ACT.rename]] : [],
     "-",
     [I.trash, one ? "Delete" : `Delete ${sel.size} files`, deleteSel, "danger"],
   ], ev.clientX, ev.clientY)
 })
 
 const shelfActions = name => [
-  [I.pencil, "Rename shelf", () => renameShelf(name)],
-  "-",
-  [I.trash, "Delete shelf", () => deleteShelf(name), "danger"],
+  [I.open, nocovers.has(name) ? "Show covers" : "Hide covers", () => { nocovers.flip(name); render() }],
+  ...name ? [[I.pencil, "Rename shelf", () => renameShelf(name)], "-", [I.trash, "Delete shelf", () => deleteShelf(name), "danger"]] : [],
 ]
 
 async function newShelf() {
   const name = await dialog("New shelf", "Shelves group your documents on this page. Deleting a shelf never deletes the files in it.", "", "Create", "all")
   if (!name) return null
   if (name.includes("/")) { toast("A shelf name can't contain /", { err: true }); return null }
-  try { await post("/api/fs", { action: "mkdir", path: join(DOCS, name) }) } catch { return null }
+  try { await fs("mkdir", join(DOCS, name)) } catch { return null }
   activeShelf = name
   await load("docs")
   toast(`Shelf ${where(name)} created. Drag files onto it.`)
@@ -355,8 +356,8 @@ async function renameShelf(name) {
   const to = await dialog("Rename shelf", "", name, "Rename", "all")
   if (!to || to == name) return
   if (to.includes("/")) return toast("A shelf name can't contain /", { err: true })
-  try { await post("/api/fs", { action: "mv", path: join(DOCS, name), to: join(DOCS, to) }) } catch { return }
-  if (collapsed.delete(name)) { collapsed.add(to); saveCollapsed() }
+  try { await fs("mv", join(DOCS, name), { to: join(DOCS, to) }) } catch { return }
+  for (const set of [collapsed, nocovers]) if (set.has(name)) { set.flip(name); set.flip(to, true) }
   if (activeShelf == name) activeShelf = to
   sel.clear()
   clipboard = null  // os caminhos copiados de dentro dela mudaram
@@ -366,9 +367,8 @@ async function renameShelf(name) {
 async function deleteShelf(name) {
   const n = items.docs.filter(e => e.shelf == name).length
   if (!await confirmBox(`Delete the shelf “${name}”?`, n ? `The ${count(n)} in it go back to Unsorted. No file is deleted.` : "It's empty.", "Delete shelf")) return
-  await post("/api/fs", { action: "unshelve", path: join(DOCS, name) })
-  collapsed.delete(name)
-  saveCollapsed()
+  await fs("unshelve", join(DOCS, name))
+  for (const set of [collapsed, nocovers]) set.flip(name, false)
   sel.clear()
   clipboard = null
   load("docs")
@@ -376,19 +376,14 @@ async function deleteShelf(name) {
 
 // mover pra estante (arrastando, pelo "Move to…" ou colando o que foi recortado)
 async function moveTo(paths, shelf) {
-  const done = []
-  for (const e of paths.map(byPath).filter(e => e && e.shelf != shelf)) {
-    try {
-      const r = await post("/api/fs", { action: "mv", path: e.path, to: join(DOCS, shelf, e.name), unique: true })
-      done.push([r.path, e.path])
-    } catch { break }
-  }
+  const done = await each(paths.map(byPath).filter(e => e && e.shelf != shelf), async e =>
+    [(await fs("mv", e.path, { to: join(DOCS, shelf, e.name), unique: true })).path, e.path])
   sel.clear()
   selecting = false
   activeShelf = shelf
   await load("docs")
   if (done.length) toast(`Moved ${count(done.length)} to ${where(shelf)}`, { action: "Undo", run: async () => {
-    for (const [now, was] of done) await post("/api/fs", { action: "mv", path: now, to: was, unique: true }).catch(() => {})
+    await each(done, ([now, was]) => fs("mv", now, { to: was, unique: true }))
     load("docs")
   } })
 }
@@ -420,39 +415,34 @@ function copySel(cut) {
 async function paste(shelf) {
   if (!clipboard) return
   const { cut, paths } = clipboard
-  let n = 0
-  for (const e of paths.map(byPath).filter(Boolean)) {
-    if (cut && e.shelf == shelf) continue
-    try { await post("/api/fs", { action: cut ? "mv" : "cp", path: e.path, to: join(DOCS, shelf, e.name), unique: true }); n++ } catch { break }
-  }
-  if (cut) clipboard = null  // recortar cola uma vez só; copiar dá pra colar de novo
+  if (cut) { clipboard = null; return moveTo(paths, shelf) }  // recortar cola uma vez só; copiar dá pra colar de novo
+  const done = await each(paths.map(byPath).filter(Boolean), e => fs("cp", e.path, { to: join(DOCS, shelf, e.name) }))
   activeShelf = shelf
   await load("docs")
   loadStats()
-  toast(`${count(n)} ${cut ? "moved" : "pasted"} into ${where(shelf)}`)
+  toast(`${count(done.length)} pasted into ${where(shelf)}`)
 }
 
 async function deleteSel() {
   const list = [...sel].map(byPath).filter(Boolean)
   if (!list.length) return
   if (!await confirmBox(list.length == 1 ? "Delete this file?" : `Delete ${count(list.length)}?`, list.length == 1 ? nameOf(list[0]) : "They stay in the trash for 15 days.", "Delete")) return
-  const ids = []
-  for (const e of list) try { ids.push((await post("/api/fs", { action: "rm", path: e.path })).id) } catch { break }
+  const done = await each(list, e => fs("rm", e.path))
   sel.clear()
   selecting = false
-  toast(`${count(ids.length)} moved to the trash`, { action: "Undo", run: async () => {
-    for (const id of ids) await post("/api/trash", { action: "restore", id }).catch(() => {})
-    load(); loadStats()
-  } })
-  load()
-  loadStats()
+  trashed(count(done.length), done)
+}
+// aviso de "foi pra lixeira" com o desfazer; done = respostas do rm
+function trashed(what, done) {
+  toast(`${what} moved to the trash`, { action: "Undo", run: async () => { await each(done, d => trash("restore", d.id)); refresh() } })
+  refresh()
 }
 
 // rótulo: o nome que aparece no lugar do nome do arquivo (o arquivo continua com o nome dele)
 async function labelItem(e) {
   const v = await dialog(e.label ? "Edit label" : "Add label", `Shown instead of “${e.name}”. The file keeps its name. Leave empty to remove the label.`, e.label || "", "Save", "all")
   if (v == null) return null
-  await post("/api/fs", { action: "label", path: e.path, label: v })
+  await fs("label", e.path, { label: v })
   sel.delete(e.path)
   await load()
   return v
@@ -462,7 +452,7 @@ async function renameItem(e) {
   const name = await dialog("Rename file", e.label ? `Label stays: “${e.label}”` : "", e.name, "Rename", "base")
   if (!name || name == e.name) return null
   if (name.includes("/")) { toast("The name can't contain /", { err: true }); return null }
-  try { await post("/api/fs", { action: "mv", path: e.path, to: join(parent(e.path), name) }) } catch { return null }
+  try { await fs("mv", e.path, { to: join(parent(e.path), name) }) } catch { return null }
   sel.delete(e.path)
   await load()
   return join(parent(e.path), name)
@@ -627,10 +617,10 @@ async function showTrash() {
   const after = () => { showTrash(); loadStats(); load() }
   $("#sheetBody").onclick = async ev => {
     const r = ev.target.closest("[data-restore]"), p = ev.target.closest("[data-purge]")
-    if (r) { const { path } = await post("/api/trash", { action: "restore", id: r.dataset.restore }); toast(`Restored to ${parent(path) || "the top"}`); after() }
-    if (p && await confirmBox("Delete forever?", "This can't be undone.", "Delete")) { await post("/api/trash", { action: "purge", id: p.dataset.purge }); after() }
+    if (r) { const { path } = await trash("restore", r.dataset.restore); toast(`Restored to ${parent(path) || "the top"}`); after() }
+    if (p && await confirmBox("Delete forever?", "This can't be undone.", "Delete")) { await trash("purge", p.dataset.purge); after() }
     if (ev.target.closest("#emptyTrash") && await confirmBox("Empty the trash?", `${t.length} ${t.length == 1 ? "item" : "items"} will be deleted forever.`, "Empty")) {
-      await post("/api/trash", { action: "empty" }); after()
+      await trash("empty"); after()
     }
   }
 }
@@ -650,7 +640,7 @@ function openViewer(e) {
 // sair de um PDF com alteração não salva pergunta antes
 async function leaveEditor() {
   if (stillSaving()) return false
-  if (editor?.dirty() && !await confirmBox("Discard changes?", "Your edits to this PDF aren't saved.", "Discard")) return false
+  if (editor?.dirty() && !await confirmBox("Discard changes?", "Your edits aren't saved.", "Discard")) return false
   editor?.destroy()
   editor = null
   return true
@@ -676,29 +666,21 @@ async function showFile() {
   if (k == "image") body.innerHTML = `<img alt="" src="${src}">`
   else if (k == "video") body.innerHTML = `<video controls autoplay playsinline src="${src}"></video>`
   else if (k == "audio") body.innerHTML = `<audio controls autoplay src="${src}"></audio>`
-  else if (k == "text") {
-    body.innerHTML = "<pre></pre>"
-    const limit = 512 * 1024  // texto gigante: mostra o começo
-    if (!e.size) body.firstChild.textContent = "(empty file)"
-    else fetch(src, { headers: { Range: `bytes=0-${limit - 1}` } }).then(r => r.text()).then(t => {
-      if (vlist[vi] == e) body.firstChild.textContent = t + (e.size > limit ? "\n\n… (large file: download it to see everything)" : "")
-    })
-  }
-  else if (k == "pdf") {
-    body.className = "pdf"
-    const { openPdf } = await import("/static/editor.js")
-    const alive = () => token == viewing
+  else {
+    // PDF e texto: editores com o mesmo contrato { dirty, saving, destroy }
+    const list = vlist, i = vi, alive = () => token == viewing
+    const { signal } = loading = new AbortController()
+    const mod = await import(k == "pdf" ? "/static/editor.js" : "/static/text.js")
     if (!alive()) return
-    loading = new AbortController()
-    const list = vlist, i = vi
-    const ed = await openPdf(body, $("#tools"), {
-      url: src, save: bytes => savePdf(e, bytes, token, list, i), toast, alive, signal: loading.signal,
-      ready: h => { if (alive()) editor = h },  // já dá pra editar enquanto as páginas carregam
-    })
-    if (ed && alive()) editor = ed
-    else ed?.destroy()
+    body.className = k == "pdf" ? k : "text"
+    const opt = { url: src, size: e.size, toast, alive, signal, ready: h => { if (alive()) editor = h } }  // ready: já dá pra editar enquanto carrega
+    const ed = await (k == "pdf" ? mod.openPdf(body, $("#tools"), { ...opt, save: bytes => savePdf(e, bytes, token, list, i) })
+      : mod.openText(body, $("#tools"), { ...opt, save: text => saveText(e, text, list, i), close: force => { if (force) { editor?.destroy(); editor = null } closeViewer() } })
+        .catch(() => null))
+    if (!alive()) ed?.destroy()
+    else if (ed) editor = ed
+    else if (k != "pdf") { body.className = ""; fallback("No preview for this kind of file.") }
   }
-  else fallback("No preview for this kind of file.")
   body.querySelector(":scope > img, :scope > video, :scope > audio")?.addEventListener("error", () => fallback("The browser can't open this file."))
 }
 
@@ -709,18 +691,26 @@ function viewerHead(e) {
 }
 
 // list/i: a posição do PDF guardada quando ele foi aberto (não a de agora, que pode ser outro arquivo)
+const put = (e, body, replace) => api(`/api/upload?path=${encodeURIComponent(e.path)}&replace=${replace}`,
+  { method: "PUT", body, headers: { "X-Mtime": Date.now() / 1000 } }).then(r => r.json())
+
 async function savePdf(e, bytes, token, list, i) {
-  const r = await api(`/api/upload?path=${encodeURIComponent(e.path)}&replace=1`, {
-    method: "PUT", body: new Blob([bytes], { type: "application/pdf" }), headers: { "X-Mtime": Date.now() / 1000 },
-  })
-  const fresh = await r.json()
-  list[i] = { ...fresh, shelf: e.shelf }
+  list[i] = { ...await put(e, new Blob([bytes], { type: "application/pdf" }), 1), shelf: e.shelf }
   const here = token == viewing  // o visualizador ainda está neste PDF
   if (here) { editor?.destroy(); editor = null }
   await load()
   loadStats()
   toast("Saved. The previous version is in the trash.")
   if (here && token == viewing) showFile()
+}
+
+// a primeira salvada guarda a versão original na lixeira; as seguintes (vários ":w") só sobrescrevem
+async function saveText(e, text, list, i) {
+  list[i] = { ...await put(e, text, e.saved ? 2 : 1), shelf: e.shelf }
+  toast(e.saved ? "Saved." : "Saved. The previous version is in the trash.")
+  e.saved = true
+  if (showing(list, i)) viewerHead(list[i])
+  refresh()
 }
 
 async function closeViewer() {
@@ -745,13 +735,13 @@ $("#vnext").onclick = () => step(1)
 
 // guardam em qual arquivo estavam antes de esperar o servidor: se a pessoa passou pro próximo
 // nesse meio tempo, a mudança vai pro arquivo certo e a tela só é atualizada se ainda for ele
-const stillSaving = () => editor?.saving?.() && (toast("Still saving the PDF. One moment…"), true)
+const stillSaving = () => editor?.saving?.() && (toast("Still saving. One moment…"), true)
 const showing = (list, i) => vlist === list && vi === i && !$("#viewer").hidden
 
 $("#vren").onclick = async () => {
   const list = vlist, i = vi, e = list[i]
   if (stillSaving()) return
-  if (editor?.dirty()) return toast("Save or discard your PDF edits first.", { err: true })
+  if (editor?.dirty()) return toast("Save or discard your edits first.", { err: true })
   const to = await renameItem(e)
   if (!to) return
   list[i] = { ...list[i], name: base(to), path: to }
@@ -772,15 +762,10 @@ $("#vdel").onclick = async () => {
   if (stillSaving()) return  // senão o salvamento em andamento traria o arquivo apagado de volta
   if (!await confirmBox("Delete this file?", e.name, "Delete")) return
   if (editor) { editor.destroy(); editor = null }
-  const { id } = await post("/api/fs", { action: "rm", path: e.path })
+  const done = await fs("rm", e.path)
   sel.delete(e.path)
-  toast(`“${nameOf(e)}” moved to the trash`, { action: "Undo", run: async () => {
-    await post("/api/trash", { action: "restore", id })
-    load(); loadStats()
-  } })
   await closeViewer()
-  load()
-  loadStats()
+  trashed(`“${nameOf(e)}”`, [done])
 }
 
 // ---------- fila de envio (um por vez, pra não sufocar o servidor) ----------
@@ -978,10 +963,13 @@ addEventListener("keydown", ev => {
   const typing = ev.target.matches("input, textarea, select, [contenteditable]")
   if (!$("#viewer").hidden) {
     // fecha depois do evento: se abrir o "Discard changes?" aqui dentro, o próprio Esc já fecharia o diálogo
+    // no editor de texto o Esc é do vim (sair: ":q" ou a seta de voltar)
+    if (ev.target.closest(".cm-editor")) return
     if (ev.key == "Escape" && !$(".padwrap")) { ev.preventDefault(); setTimeout(closeViewer) }
     else if (typing || $(".padwrap") || ev.target.matches("video, audio") || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return
     else if (ev.key == "ArrowLeft") step(-1)
     else if (ev.key == "ArrowRight") step(1)
+    else if (ev.key == "Enter" && editor?.focus && !ev.target.closest("#viewer")) { ev.preventDefault(); editor.focus() }
     return
   }
   if (!$("#sheet").hidden) { if (ev.key == "Escape") closeSheet(); return }

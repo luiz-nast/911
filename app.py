@@ -12,9 +12,11 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
 
+import pypdfium2
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -68,13 +70,13 @@ async def auth(request: Request, call_next):
     return RedirectResponse("/login")
 
 
-def safe(path: str, root_ok=False) -> Path:
+def safe(path: str) -> Path:
     # nada que comece com "." (pega "..", a lixeira, os .part e os .json de origem)
     parts = [s for s in path.split("/") if s]
     if any(s.startswith(".") for s in parts):
         raise HTTPException(400, "invalid path")
     p = DATA.joinpath(*parts).resolve()
-    if not p.is_relative_to(DATA) or (p == DATA and not root_ok):
+    if not p.is_relative_to(DATA) or p == DATA:
         raise HTTPException(400, "invalid path")
     return p
 
@@ -100,17 +102,12 @@ def unique(p: Path) -> Path:
     return p
 
 
-def walk(top: Path):
-    # todos os arquivos visíveis embaixo de top (pula pastas/arquivos que começam com ".")
-    for root, dirs, files in os.walk(top):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        yield Path(root), dirs, [f for f in files if not f.startswith(".")]
+def visible(p: Path) -> list[Path]:
+    return [c for c in p.iterdir() if not c.name.startswith(".")]
 
 
 def size(p: Path) -> int:
-    if p.is_file():
-        return p.stat().st_size
-    return sum((r / f).stat().st_size for r, _, fs in walk(p) for f in fs)
+    return p.stat().st_size if p.is_file() else sum(size(c) for c in visible(p))
 
 
 # o que não cabe no nome do arquivo (de onde veio, o rótulo) fica num ".<nome>.json" escondido do lado dele
@@ -127,13 +124,7 @@ def read_side(p: Path) -> dict:
 
 def write_side(p: Path, **changes):
     # None apaga a chave; sem chave nenhuma, o .json some
-    meta = read_side(p)
-    for k, v in changes.items():
-        if v is None:
-            meta.pop(k, None)
-        else:
-            meta[k] = v
-    if meta:
+    if meta := {k: v for k, v in (read_side(p) | changes).items() if v is not None}:
         side(p).write_text(json.dumps(meta))
     else:
         side(p).unlink(missing_ok=True)
@@ -149,14 +140,8 @@ def entry(p: Path) -> dict:
     st = p.stat()
     # "added" é o ctime: muda quando o arquivo chega aqui, mesmo com a data original preservada no mtime
     e = {"name": p.name, "path": rel(p), "dir": p.is_dir(), "mtime": st.st_mtime, "added": st.st_ctime}
-    if e["dir"]:
-        e["n"] = sum(1 for c in p.iterdir() if not c.name.startswith("."))
-    else:
-        e["size"] = st.st_size
-        meta = read_side(p)
-        for k in ("src", "label"):
-            if meta.get(k):
-                e[k] = meta[k]
+    if not e["dir"]:
+        e |= {"size": st.st_size} | {k: v for k, v in read_side(p).items() if k in ("src", "label")}
     return e
 
 
@@ -207,36 +192,25 @@ def logout():
 
 
 @app.get("/api/list")
-def list_dir(path: str = "", deep: bool = False):
+def list_dir(path: str, deep: bool = False):
     # deep=1: cada pasta já vem com os arquivos dela (as estantes de Documents numa chamada só)
-    p = safe(path, root_ok=True)
+    p = safe(path)
     if not p.is_dir():
         raise HTTPException(404, "folder not found")
-    out = []
-    for c in p.iterdir():
-        if c.name.startswith("."):
-            continue
-        e = entry(c)
-        if deep and e["dir"]:
-            e["items"] = [entry(x) for x in c.iterdir() if x.is_file() and not x.name.startswith(".")]
-        out.append(e)
-    return out
+    return [entry(c) | ({"items": [entry(x) for x in visible(c) if x.is_file()]} if deep and c.is_dir() else {})
+            for c in visible(p)]
 
 
 @app.get("/api/stats")
 def stats():
-    count, used = 0, 0
-    for root, _, files in walk(DATA):
-        count += len(files)
-        used += sum((root / f).stat().st_size for f in files)
-    return {"files": count, "used": used, "trash": len(list(TRASH.glob("*.json"))),
-            "free": shutil.disk_usage(DATA).free}
+    return {"used": size(DATA), "trash": len(list(TRASH.glob("*.json"))), "free": shutil.disk_usage(DATA).free}
 
 
 @app.put("/api/upload")
-async def upload(path: str, request: Request, replace: bool = False):
+async def upload(path: str, request: Request, replace: int = 0):
     # o corpo da requisição é o arquivo cru, gravado direto no disco (nada de multipart em /tmp)
-    # replace=1 (o editor de PDF salvando): a versão anterior vai pra lixeira
+    # replace=1 (editores salvando): a versão anterior vai pra lixeira
+    # replace=2 (do segundo ":w" em diante): só sobrescreve, senão cada salvada encheria a lixeira
     dest = safe(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{uuid.uuid4().hex}.part")
@@ -247,10 +221,11 @@ async def upload(path: str, request: Request, replace: bool = False):
         if mtime := request.headers.get("x-mtime"):  # mantém a data original do arquivo
             os.utime(tmp, (float(mtime), float(mtime)))
         keep = {}
-        if replace and dest.is_file():
+        if replace == 1 and dest.is_file():
             keep = read_side(dest)  # rótulo e origem continuam valendo pra versão nova
             to_trash(dest)
-        dest = unique(dest)
+        if replace != 2:
+            dest = unique(dest)
         tmp.rename(dest)
         if keep:
             write_side(dest, **keep)
@@ -309,9 +284,8 @@ def fs(body: dict):
             p = existing(body["path"])
             if not p.is_dir():
                 raise HTTPException(400, "not a shelf")
-            for c in list(p.iterdir()):
-                if not c.name.startswith("."):
-                    move(c, unique(p.parent / c.name))
+            for c in visible(p):
+                move(c, unique(p.parent / c.name))
             shutil.rmtree(p)  # só sobrou coisa escondida (.part de envio interrompido, .json órfão)
         case "rm":  # vai pra lixeira
             return {"id": to_trash(existing(body["path"]))}  # o id serve pro "desfazer"
@@ -336,25 +310,34 @@ def raw(path: str, dl: bool = False):
     return r
 
 
+thumb_lock = threading.Lock()  # uma por vez: o pdfium não aceita threads, e o servidor tem 1 vCPU
+
+
+def picture(p: Path) -> Image.Image:
+    if p.suffix.lower() == ".pdf":  # a capa: primeira página
+        with closing(pypdfium2.PdfDocument(p)) as pdf:
+            w, h = pdf[0].get_size()
+            return pdf[0].render(scale=min(480 / w, 960 / h)).to_pil().convert("RGB")
+    with Image.open(p) as im:
+        im.draft("RGB", (960, 960))  # JPEG grande decodifica já reduzido
+        im = ImageOps.exif_transpose(im)
+        im.thumbnail((960, 960))
+        return im.convert("RGBA" if im.has_transparency_data else "RGB")
+
+
 @app.get("/thumb/{path:path}")
 def thumb(path: str):
-    # miniatura de imagem, gerada uma vez e guardada em data/.thumbs
+    # gerada uma vez e guardada em data/.thumbs; a chave é o inode, então mudar de estante não refaz
     p = existing(path)
     st = p.stat()
-    key = hashlib.sha1(f"{rel(p)}:{st.st_mtime_ns}:{st.st_size}:960".encode()).hexdigest()
-    out = THUMBS / f"{key}.webp"
-    if not out.exists():
-        try:
-            with Image.open(p) as im:
-                im.draft("RGB", (960, 960))  # JPEG grande decodifica já reduzido
-                im = ImageOps.exif_transpose(im)
-                im.thumbnail((960, 960))
-                im = im.convert("RGBA" if im.has_transparency_data else "RGB")
-                tmp = out.with_suffix(f".{uuid.uuid4().hex}")
-                im.save(tmp, "WEBP", quality=80)
-                tmp.rename(out)
-        except Exception:
-            raise HTTPException(415, "no thumbnail")
+    out = THUMBS / f"{st.st_ino}-{st.st_mtime_ns}-{st.st_size}.webp"
+    with thumb_lock:
+        if not out.exists():
+            try:
+                picture(p).save(out.with_suffix(".tmp"), "WEBP", quality=80)
+                out.with_suffix(".tmp").rename(out)
+            except Exception:
+                raise HTTPException(415, "no thumbnail")
     return FileResponse(out, headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
 
@@ -399,9 +382,7 @@ def title_for(f: Path, fallback: str) -> str:
 def friendly(out: list[str]) -> str:
     text = "\n".join(out)
     if "not a bot" in text or "Sign in to confirm" in text:
-        if YOUTUBE_PROXY:
-            return "YouTube blocked the download even through WARP. Try again in a few minutes; if it keeps happening, add cookies (see the README)."
-        return "YouTube blocked the server. It needs the WARP proxy or cookies from a Google account (see the README)."
+        return "YouTube blocked the download. Try again in a few minutes; if it keeps happening, see the README (WARP proxy or cookies)."
     if YOUTUBE_PROXY and re.search(r"proxy|socks|Connection refused|Name does not resolve|Name or service not known|Temporary failure in name resolution", text, re.I):
         return "Couldn't reach the WARP proxy. Restart it with: docker compose up -d"
     if "No video formats" in text or not out:
@@ -557,6 +538,9 @@ def janitor():
                     purge(j.stem)
             except (OSError, ValueError, KeyError, HTTPException):
                 pass  # sumiu no meio do caminho (a pessoa esvaziou a lixeira ao mesmo tempo)
+        for t in THUMBS.iterdir():  # miniatura é descartável: com mais de 30 dias sai, e se precisar é refeita
+            if t.stat().st_mtime < time.time() - 30 * 86400:
+                t.unlink(missing_ok=True)
         time.sleep(3600)
 
 

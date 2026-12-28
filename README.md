@@ -60,6 +60,20 @@ No celular, o botão **Select** liga o modo seleção (o toque marca em vez de a
 
 Copiar cria uma cópia de verdade do arquivo (nome repetido vira `nome (2).pdf`). Recortar e colar move. Por baixo dos panos cada estante é uma pasta dentro de `data/Documents/`, então pelo terminal tudo continua organizado.
 
+### 📖 Capas
+
+PDF e foto mostram a capa no cartão (no PDF, a primeira página). O servidor gera uma vez, uma por vez, e guarda em `data/.thumbs`; o que tem mais de 30 dias é apagado e refeito se precisar. Sem capa (TXT, planilha, PDF com senha), aparece a extensão. No `⋯` da estante, **Hide covers** esconde as capas dela neste navegador, pra documento pessoal não ficar à mostra.
+
+### ⌨️ Editor de texto
+
+Qualquer arquivo que seja texto abre no editor, com qualquer extensão (`.txt`, `.ahk`, `.py`, `.conf`…). Binário mostra só o download.
+
+- **Vim** vem ligado; o botão no topo liga/desliga e o navegador lembra. `:w` salva, `:q` sai, `:wq` os dois, `:q!` descarta. `Ctrl + S` também salva.
+- Com o arquivo aberto, `←` `→` trocam de arquivo; `Enter` ou um clique entra no texto.
+- A primeira salvada guarda a versão original na lixeira; as seguintes só sobrescrevem.
+- Mantém a quebra de linha do Windows. Arquivo antigo em ANSI ou UTF-16 abre com os acentos certos e é salvo em UTF-8 com BOM.
+- Acima de 2 MB mostra só o começo, sem editar.
+
 ### 📄 Editor de PDF
 
 Abrir um PDF em Documents já abre o editor:
@@ -111,9 +125,10 @@ Os downloads rodam um de cada vez (o servidor tem 1 vCPU), com limite de 2 GB e 
 │   ├── app.css         # cores e medidas do design
 │   ├── app.js          # abas, feed, upload, visualizador, lixeira
 │   ├── editor.js       # editor de PDF (carregado só quando abre um PDF)
+│   ├── text.js         # editor de texto com vim (idem, só quando abre um texto)
 │   ├── login.html
 │   ├── fonts/          # Archivo e JetBrains Mono (as do design, licença OFL), servidas daqui
-│   └── vendor/         # PDF.js 6.4 (Apache-2.0, build "legacy", roda em iPhone mais antigo) e pdf-lib 1.17 (MIT)
+│   └── vendor/         # PDF.js 6.4 (Apache-2.0, build "legacy", roda em iPhone mais antigo) pdf-lib 1.17 (MIT) e CodeMirror 6 + codemirror-vim (MIT)
 ├── data/               # os arquivos (volume, FORA do git)
 │   ├── Energy/
 │   ├── Documents/      # cada estante é uma pasta aqui dentro
@@ -149,13 +164,13 @@ Os downloads rodam um de cada vez (o servidor tem 1 vCPU), com limite de 2 GB e 
 | `GET/POST /login`, `POST /logout` | sessão |
 | `GET /api/list?path=Energy` | conteúdo de uma pasta (`src` = de onde veio, `label` = rótulo). `deep=1` traz o conteúdo das estantes junto |
 | `GET /api/stats` | espaço usado, livre e itens na lixeira |
-| `PUT /api/upload?path=` | corpo cru = arquivo; `X-Mtime` opcional; `replace=1` manda a versão anterior pra lixeira |
+| `PUT /api/upload?path=` | corpo cru = arquivo; `X-Mtime` opcional; `replace=1` manda a versão anterior pra lixeira, `replace=2` só sobrescreve |
 | `POST /api/fs` | `{"action": ..., "path": "...", "to": "..."}` com `mkdir` (estante nova), `mv` (`"unique": true` evita conflito de nome), `cp`, `label` (`"label": "..."`, vazio tira), `unshelve` (apaga a estante e devolve os arquivos) e `rm` (lixeira, devolve o `id`) |
 | `POST /api/fetch` | `{"url": "..."}`: salva por link em Energy, em segundo plano |
 | `GET /api/jobs`, `POST /api/jobs/dismiss` | downloads por link (estado, progresso, erro) |
 | `GET /api/trash` / `POST /api/trash` | lista (com `expires`); `{"action": "restore" \| "purge" \| "empty", "id": "..."}`. Restaurar um arquivo cuja estante já foi apagada manda ele pro Unsorted |
 | `GET /raw/<caminho>` | o arquivo (`?dl=1` força download) |
-| `GET /thumb/<caminho>` | miniatura WebP de imagem (até 960 px) |
+| `GET /thumb/<caminho>` | miniatura WebP de imagem ou da primeira página do PDF |
 
 ## 🚀 Subir do zero
 
